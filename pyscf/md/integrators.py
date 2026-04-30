@@ -604,3 +604,99 @@ class NVTBerendson(_Integrator):
         necessary equations of motion for the velocity is
             v(t_i+1) = v(t_i) + /delta t * 0.5(a(t_i+1) + a(t_i))'''
         return self.veloc + 0.5 * self.dt * (self.accel + next_accel)
+    
+class NVTLangevin(_Integrator):
+    '''Langevin (constant N, V, T) molecular dynamics
+
+    Args:
+        method : lib.GradScanner or rhf.GradientsMixin instance, or
+        has nuc_grad_method method.
+            Method by which to compute the energy gradients and energies
+            in order to propagate the equations of motion. Realistically,
+            it can be any callable object such that it returns the energy
+            and potential energy gradient when given a mol.
+
+        T      : float
+            Target temperature for the NVT Ensemble. Given in K.
+
+        gamma   : float
+            Friction coefficient for Langevin dynamics. 
+            Has units of 1/time.
+
+    Attributes:
+        accel : ndarray
+            Current acceleration for the simulation. Values are given
+            in atomic units (Bohr/a.u.^2). Dimensions is (natm, 3) such as
+
+             [[x1, y1, z1],
+             [x2, y2, z2],
+             [x3, y3, z3]]
+    '''
+
+    def __init__(self, method, T, gamma, **kwargs):
+        self.T = T
+        self.gamma = gamma
+        self.accel = None
+        super().__init__(method, **kwargs)
+
+    def _next(self):
+        '''Computes the next frame of the simulation and sets all internal
+         variables to this new frame. First computes the new geometry,
+         then the next acceleration, and finally the velocity, all according
+         to the Velocity Verlet algorithm.
+
+        Returns:
+            The next frame of the simulation.
+        '''
+
+        # If no acceleration, compute that first, and then go
+        # onto the next step
+        if self.accel is None:
+            next_epot, next_accel = self._compute_accel()
+
+        else:
+            self._compute_veloc()
+            self.mol.set_geom_(self._next_geometry(), unit='B')
+            self.mol.build()
+            next_epot, next_accel = self._compute_accel()
+            self.veloc = self._next_velocity(next_accel)
+
+        self.epot = next_epot
+        self.ekin = self.compute_kinetic_energy()
+        self.accel = next_accel
+
+        return _toframe(self)
+
+    def _compute_accel(self):
+        '''Given the current geometry, computes the acceleration
+        for each atom.'''
+        e_tot, grad = self.scanner(self.mol)
+        if not self.scanner.converged:
+            raise RuntimeError('Gradients did not converge!')
+
+        a = -1 * grad / self._masses.reshape(-1, 1)
+        return e_tot, a
+
+    def _compute_veloc(self):
+        '''Langevin velocity scaling
+        v = -∇U/(M * \gamma) - a/\gamma + (2 * kB * T)**(1/2) * R/(M * \gamma)**(-1/2)
+        where R is a random number drawn from a normal distribution with mean 0 and variance 1.
+        '''
+        force = self.accel * self._masses.reshape(-1, 1)
+        self.veloc = force / (self._masses.reshape(-1, 1) * self.gamma) - self.accel / self.gamma + \
+            np.random.normal(0, 1, self.veloc.shape) * np.sqrt(2 * data.nist.BOLTZMANN * self.T / (self._masses.reshape(-1, 1) * self.gamma))
+        return        
+
+    def _next_geometry(self):
+        '''Computes the next geometry using the Velocity Verlet algorithm. The
+        necessary equations of motion for the position is
+            r(t_i+1) = r(t_i) + /delta t * v(t_i) + 0.5(/delta t)^2 a(t_i)
+        '''
+        return self.mol.atom_coords() + self.dt * self.veloc + \
+            0.5 * (self.dt ** 2) * self.accel
+
+    def _next_velocity(self, next_accel):
+        '''Compute the next velocity using the Velocity Verlet algorithm. The
+        necessary equations of motion for the velocity is
+            v(t_i+1) = v(t_i) + /delta t * 0.5(a(t_i+1) + a(t_i))'''
+        return self.veloc + 0.5 * self.dt * (self.accel + next_accel)
