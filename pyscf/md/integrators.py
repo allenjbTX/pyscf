@@ -679,12 +679,19 @@ class NVTLangevin(_Integrator):
 
     def _compute_veloc(self):
         '''Langevin velocity scaling
-        v = -∇U/(M * \gamma) - a/\gamma + (2 * kB * T)**(1/2) * R/(M * \gamma)**(-1/2)
-        where R is a random number drawn from a normal distribution with mean 0 and variance 1.
+        v = -\nabla U/(M * \gamma) - a/\gamma
+            + (2 * kB * T)**(1/2) * R/(M * \gamma)**(-1/2)
+        where R is a random number drawn from a normal 
+        distribution with mean 0 and variance 1.
         '''
         force = self.accel * self._masses.reshape(-1, 1)
-        self.veloc = force / (self._masses.reshape(-1, 1) * self.gamma) - self.accel / self.gamma + \
-            np.random.normal(0, 1, self.veloc.shape) * np.sqrt(2 * data.nist.BOLTZMANN * self.T / (self._masses.reshape(-1, 1) * self.gamma))
+        self.veloc = (
+            force / (self._masses.reshape(-1, 1) * self.gamma)
+            - self.accel / self.gamma
+            + np.random.normal(0, 1, self.veloc.shape)
+              * np.sqrt(2 * data.nist.BOLTZMANN * self.T
+                         / (self._masses.reshape(-1, 1) * self.gamma))
+        )
         return        
 
     def _next_geometry(self):
