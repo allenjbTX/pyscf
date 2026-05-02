@@ -604,3 +604,130 @@ class NVTBerendson(_Integrator):
         necessary equations of motion for the velocity is
             v(t_i+1) = v(t_i) + /delta t * 0.5(a(t_i+1) + a(t_i))'''
         return self.veloc + 0.5 * self.dt * (self.accel + next_accel)
+
+class NVTCSVR(_Integrator):
+    '''Bussi-Donadio-Parrinello, aka canonical sampling through velocity 
+    rescaling (CSVR), molecular dynamics (constant N, V, T) 
+
+    Args:
+        method : lib.GradScanner or rhf.GradientsMixin instance, or
+        has nuc_grad_method method.
+            Method by which to compute the energy gradients and energies
+            in order to propagate the equations of motion. Realistically,
+            it can be any callable object such that it returns the energy
+            and potential energy gradient when given a mol.
+
+        T      : float
+            Target temperature for the NVT Ensemble. Given in K.
+
+        taut   : float
+            Time constant for temperature coupling.
+            Given in atomic units.
+
+    Attributes:
+        accel : ndarray
+            Current acceleration for the simulation. Values are given
+            in atomic units (Bohr/a.u.^2). Dimensions is (natm, 3) such as
+
+             [[x1, y1, z1],
+             [x2, y2, z2],
+             [x3, y3, z3]]
+    '''
+
+    def __init__(self, method, T, taut, **kwargs):
+        self.T = T
+        self.taut = taut
+        self.accel = None
+        super().__init__(method, **kwargs)
+
+    def _next(self):
+        '''Computes the next frame of the simulation and sets all internal
+         variables to this new frame. First computes the new geometry,
+         then the next acceleration, and finally the velocity, all according
+         to the Velocity Verlet algorithm.
+
+        Returns:
+            The next frame of the simulation.
+        '''
+
+        # If no acceleration, compute that first, and then go
+        # onto the next step
+        if self.accel is None:
+            next_epot, next_accel = self._compute_accel()
+
+        else:
+            self._scale_velocities()
+            self.mol.set_geom_(self._next_geometry(), unit='B')
+            self.mol.build()
+            next_epot, next_accel = self._compute_accel()
+            self.veloc = self._next_velocity(next_accel)
+
+        self.epot = next_epot
+        self.ekin = self.compute_kinetic_energy()
+        self.accel = next_accel
+
+        return _toframe(self)
+
+    def _compute_accel(self):
+        '''Given the current geometry, computes the acceleration
+        for each atom.'''
+        e_tot, grad = self.scanner(self.mol)
+        if not self.scanner.converged:
+            raise RuntimeError('Gradients did not converge!')
+
+        a = -1 * grad / self._masses.reshape(-1, 1)
+        return e_tot, a
+
+    def _scale_velocities(self):
+        '''NVT CSVR velocity scaling
+        
+        v_rescale(t) = v(t) * sqrt(K_new / K)
+        K_new / K    = c + (K_bar / (N_f * K)) * (1 - c) * (R_1**2 + S)
+                       + 2 * sqrt(c) * sqrt((K_bar / (N_f * K)) * (1 - c)) * R_1
+        K_bar        = (1/2) * N_f * k_B * T_0
+        c            = exp(-dt / tau)
+        R_1          ~ N(0, 1)
+        S            = sum_{i=2}^{N_f} R_i**2
+        '''
+        tautscl = self.dt / self.taut                               # dt / tau
+        e_kin = self.ekin                                           # K
+        dof = 3 * self.mol.natm                                     # N_f
+        e_kin_bar = (                                               # K_bar
+                        0.5 * dof * data.nist.BOLTZMANN 
+                        / data.nist.HARTREE2J * self.T  
+        )                                                           
+        c = np.exp(-tautscl)                                        # c
+        rand_1 = np.random.normal(0, 1)                             # R_1
+        chi_sq = np.random.chisquare(3 * self.mol.natm - 1)         # S
+        K_new_over_K = (                                            # K_new / K
+                        c + (e_kin_bar / (e_kin * dof) ) * (1 - c) 
+                        * (rand_1 ** 2 + chi_sq) + 2 * np.sqrt(c) 
+                        * np.sqrt((e_kin_bar / e_kin) * (1 - c)) * rand_1
+        )
+        # compute velocity scaling factor
+        scl_temp = np.sqrt(K_new_over_K)
+
+        # Limit the velocity scaling to reasonable values
+        # (taken from ase md/nvtberendson.py)
+        # if scl_temp > 1.1:
+        #     scl_temp = 1.1
+        # if scl_temp < 0.9:
+        #     scl_temp = 0.9
+
+        self.veloc = self.veloc * scl_temp
+        return
+
+    def _next_geometry(self):
+        '''Computes the next geometry using the Velocity Verlet algorithm. The
+        necessary equations of motion for the position is
+            r(t_i+1) = r(t_i) + /delta t * v(t_i) + 0.5(/delta t)^2 a(t_i)
+        '''
+        return self.mol.atom_coords() + self.dt * self.veloc + \
+            0.5 * (self.dt ** 2) * self.accel
+
+    def _next_velocity(self, next_accel):
+        '''Compute the next velocity using the Velocity Verlet algorithm. The
+        necessary equations of motion for the velocity is
+            v(t_i+1) = v(t_i) + /delta t * 0.5(a(t_i+1) + a(t_i))'''
+        return self.veloc + 0.5 * self.dt * (self.accel + next_accel)
+    
